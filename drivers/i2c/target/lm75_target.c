@@ -20,6 +20,21 @@
 #include <zephyr/logging/log.h>
 LOG_MODULE_REGISTER(lm75_target, CONFIG_I2C_LM75_TARGET_LOG_LEVEL);
 
+/*
+ * After this many consecutive transient read failures, stop serving the
+ * last good reading and serve LM75_TARGET_STALE_MILLIC instead, so the fans
+ * don't follow an old temperature. 4 matches the PECI bus driver, which
+ * does a full bus reset on the 4th consecutive timeout.
+ */
+#define LM75_TARGET_MAX_FAILS		4
+
+/*
+ * Mirrors the safe temperature x86_peci_temp reports for an invalid PECI
+ * reply (PECI_SAFE_TEMP), so a sensor that keeps failing drives the fans
+ * the same way as a CPU that answers with an error.
+ */
+#define LM75_TARGET_STALE_MILLIC	72000
+
 struct i2c_lm75_target_data {
 	struct i2c_target_config config;
 	const struct device *dev;
@@ -38,6 +53,8 @@ struct i2c_lm75_target_data {
 	atomic_t have_last_good;
 	/* Cleared on TURN_OFF: a poll still running then discards its result */
 	atomic_t polling;
+	/* Consecutive transient read failures; touched only by the poll and PM */
+	uint8_t fail_count;
 };
 
 struct i2c_lm75_target_config {
@@ -130,23 +147,37 @@ static void get_target_sensor_temp(struct k_work *work)
 	 * failsafe-temp-millic in lm75-base.yaml):
 	 *  -ENODEV:  target_sensor is not ready (e.g. x86_peci_temp before the
 	 *            CPU is up): serve failsafe-temp-millic.
-	 *  -EBADMSG: target_sensor answered with a sensor error; if it still
-	 *            provides a value through channel_get (x86_peci_temp: its
-	 *            safe temperature on a 0x8000 reply), serve that value.
+	 *  -EBADMSG: target_sensor's reply was not a usable reading; if it
+	 *            still provides a value through channel_get (x86_peci_temp:
+	 *            its safe temperature on a 0x8000-0x81FF reply), serve that
+	 *            value. Otherwise (x86_peci_temp: bad FCS) handle it as
+	 *            below.
 	 *  other:    transient failure while target_sensor should be readable
 	 *            (e.g. a PECI transfer error): keep serving the last good
 	 *            reading, or failsafe-temp-millic if there is none yet.
+	 *            From the LM75_TARGET_MAX_FAILS-th failure in a row, serve
+	 *            LM75_TARGET_STALE_MILLIC until a read succeeds.
 	 */
 	if (ret == 0) {
+		data->fail_count = 0;
 		data->last_good = temp;
 		atomic_set(&data->have_last_good, 1);
 	} else if (ret == -EBADMSG &&
 		   sensor_channel_get(config->temp_sensor, SENSOR_CHAN_DIE_TEMP, &temp) == 0) {
+		data->fail_count = 0;
 		note = " (sensor error, sensor's safe value)";
+	} else if (ret != -ENODEV &&
+		   ++data->fail_count >= LM75_TARGET_MAX_FAILS) {
+		data->fail_count = LM75_TARGET_MAX_FAILS; /* don't wrap */
+		temp = lm75_target_failsafe_value(LM75_TARGET_STALE_MILLIC);
+		note = " (read failed repeatedly, stale value)";
 	} else if (ret != -ENODEV && atomic_get(&data->have_last_good)) {
 		temp = data->last_good;
 		note = " (read failed, last good reading)";
 	} else {
+		if (ret == -ENODEV) {
+			data->fail_count = 0;
+		}
 		temp = lm75_target_failsafe_value(config->failsafe_millic);
 		note = (ret == -ENODEV) ? " (sensor not ready, failsafe)" :
 					  " (read failed, no reading yet, failsafe)";
@@ -210,7 +241,8 @@ static int lm75_target_write_received(struct i2c_target_config *config,
 	 * I2C controller support
 	 */
 	if (data->write_reg) {
-		data->reg_ptr = val;
+		/* Two pointer bits (4 registers), as on a real LM75 */
+		data->reg_ptr = val & 0x03;
 		/*
 		 * Always resync to the MSB slot here, regardless of which
 		 * register this points to (including Configuration, a
@@ -369,6 +401,7 @@ static int lm75_target_pm_action(const struct device *dev,
 		atomic_set(&data->polling, 0);
 		k_work_cancel_delayable(&data->sensor_work);
 		atomic_set(&data->sensor_valid, 0);
+		data->fail_count = 0;
 		/* The last reading predates the power loss: never serve it again */
 		atomic_set(&data->have_last_good, 0);
 		/*

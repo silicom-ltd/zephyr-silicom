@@ -26,14 +26,20 @@ properties:
       error its sample fetch returns:
         -ENODEV   target-sensor is not ready (e.g. x86_peci_temp before the
                   CPU is up): this failsafe value.
-        -EBADMSG  target-sensor answered with a sensor error. If its
+        -EBADMSG  target-sensor's reply was not a usable reading. If its
                   channel_get still succeeds, the value it returns is served
-                  (x86_peci_temp: 72 deg C on a 0x8000 reply); otherwise the
+                  (x86_peci_temp: 72 deg C on a 0x8000-0x81FF error-code
+                  reply). If channel_get fails (x86_peci_temp: bad FCS), the
                   error is handled like any other.
         other     transient failure (e.g. a PECI transfer error): the last
-                  successful reading, or this failsafe value if there has
-                  been none since boot or since the power domain was last
-                  turned off.
+                  successful reading for up to 3 failures in a row, or this
+                  failsafe value if there has been none since boot or since
+                  the power domain was last turned off. From the 4th failure
+                  in a row, 72 deg C is served instead, until a read
+                  succeeds, so the fans don't follow an old temperature.
+      The count of failures in a row restarts on a successful read, on a
+      value served from channel_get, on -ENODEV and when the power domain
+      is turned off.
       This failsafe value is also served before the first poll and while
       the power domain supplying target-sensor is off
       (PM_DEVICE_ACTION_TURN_OFF). A target-sensor that returns -EBADMSG
