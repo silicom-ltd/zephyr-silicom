@@ -24,15 +24,16 @@ struct mfd_max31785_config {
 };
 
 struct mfd_max31785_data {
-	uint32_t last_time;
+	/* Uptime in ticks at the end of the last access; protected by lock */
+	int64_t last_ticks;
 	struct k_mutex lock;
 };
 
-#define MAX31785_US_DELAY 9000 
 /*
- * MAX31785 has an issue with accesses coming to quickly behind the previous.
- * Ensure at least 250us between each access.
+ * MAX31785 has an issue with accesses coming too quickly behind the previous.
+ * Ensure at least 9 ms between each access.
  */
+#define MAX31785_US_DELAY 9000
 #if 0
 static void max31785_timer_callback(struct k_timer *timer)
 {
@@ -44,12 +45,23 @@ static void max31785_timer_callback(struct k_timer *timer)
 K_TIMER_DEFINE(max31785_timer, max31785_timer_callback, NULL);
 #endif
 
+/*
+ * Wait until MAX31785_US_DELAY has passed since the last access. Call with
+ * data->lock held. Uses the 64-bit uptime, which doesn't wrap (the 32-bit
+ * cycle counter used before is 28 bits wide on MEC172x and wraps every
+ * 2 h 16 min 32 s; after a wrap the old code busy-waited ~28 minutes).
+ * The wait is never longer than MAX31785_US_DELAY.
+ */
 static inline void max31785_delay(struct mfd_max31785_data *data)
 {
-	int32_t time_between = k_ticks_to_us_ceil32(k_cycle_get_32() - data->last_time);
+	int64_t elapsed_us = k_ticks_to_us_ceil64(k_uptime_ticks() - data->last_ticks);
 
-	if (time_between < MAX31785_US_DELAY) {
-		k_busy_wait(MAX31785_US_DELAY-time_between);
+	if (elapsed_us < 0) {
+		elapsed_us = 0;
+	}
+
+	if (elapsed_us < MAX31785_US_DELAY) {
+		k_busy_wait((uint32_t)(MAX31785_US_DELAY - elapsed_us));
 	}
 }
 
@@ -60,10 +72,10 @@ int mfd_max31785_write_byte(const struct device *dev, int page, uint8_t reg, uin
 
 	int ret;
 
-	max31785_delay(data);
 	k_mutex_lock(&data->lock, K_FOREVER);
+	max31785_delay(data);
 	ret = pmbus_write_byte_data(&config->smbus, page, reg, byte);
-	data->last_time = k_cycle_get_32();
+	data->last_ticks = k_uptime_ticks();
 	k_mutex_unlock(&data->lock);
 
 	return ret;
@@ -76,10 +88,10 @@ int mfd_max31785_read_byte(const struct device *dev, int page, uint8_t reg, uint
 
 	int ret;
 
-	max31785_delay(data);
 	k_mutex_lock(&data->lock, K_FOREVER);
+	max31785_delay(data);
 	ret = pmbus_read_byte_data(&config->smbus, page, reg, val);
-	data->last_time = k_cycle_get_32();
+	data->last_ticks = k_uptime_ticks();
 	k_mutex_unlock(&data->lock);
 
 	return ret;
@@ -92,10 +104,10 @@ int mfd_max31785_write_word(const struct device *dev, int page, uint8_t reg, uin
 
 	int ret;
 
-	max31785_delay(data);
 	k_mutex_lock(&data->lock, K_FOREVER);
+	max31785_delay(data);
 	ret = pmbus_write_word_data(&config->smbus, page, reg, word);
-	data->last_time = k_cycle_get_32();
+	data->last_ticks = k_uptime_ticks();
 	k_mutex_unlock(&data->lock);
 
 	return ret;
@@ -108,10 +120,10 @@ int mfd_max31785_read_word(const struct device *dev, int page, uint8_t reg, uint
 
 	int ret;
 
-	max31785_delay(data);
 	k_mutex_lock(&data->lock, K_FOREVER);
+	max31785_delay(data);
 	ret = pmbus_read_word_data(&config->smbus, page, 0, reg, val);
-	data->last_time = k_cycle_get_32();
+	data->last_ticks = k_uptime_ticks();
 	k_mutex_unlock(&data->lock);
 
 	return ret;
@@ -124,10 +136,10 @@ int mfd_max31785_write_block(const struct device *dev, int page, uint8_t reg, ui
 
 	int ret;
 
-	max31785_delay(data);
 	k_mutex_lock(&data->lock, K_FOREVER);
+	max31785_delay(data);
 	ret = pmbus_write_block_data(&config->smbus, page, reg, count, buf);
-	data->last_time = k_cycle_get_32();
+	data->last_ticks = k_uptime_ticks();
 	k_mutex_unlock(&data->lock);
 	
 	return ret;
