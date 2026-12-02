@@ -327,13 +327,20 @@ static int espi_xec_send_vwire(const struct device *dev,
 		 */
 		uint16_t rd_cnt = ESPI_XEC_VWIRE_SEND_TIMEOUT;
 
-		while (sys_read8(regaddr + SMVW_BI_SRC_CHG) && rd_cnt--) {
+		/*
+		 * Same pacing as before (up to 1000 x 1 us, then a last
+		 * read). Fail only if the change bit is still set after the
+		 * last wait: the old post-decrement wrapped rd_cnt to 0xFFFF
+		 * on a real timeout (reported as success) and reported a
+		 * send that completed on the last poll as a timeout.
+		 */
+		while (sys_read8(regaddr + SMVW_BI_SRC_CHG)) {
+			if (rd_cnt == 0) {
+				LOG_ERR("VW %d send timeout", signal);
+				return -ETIMEDOUT;
+			}
+			rd_cnt--;
 			k_busy_wait(1);
-		}
-
-		if (rd_cnt == 0) {
-			LOG_ERR("VW %d send timeout", signal);
-			return -ETIMEDOUT;
 		}
 	}
 
