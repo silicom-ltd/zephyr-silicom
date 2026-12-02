@@ -306,9 +306,32 @@ static int x86_peci_temp_channel_get(const struct device *dev, enum sensor_chann
 	return sensor_value_from_float(val, data->temp_out);
 }
 
+/* SENSOR_ATTR_UPPER_THRESH reports TjMax, once it has been read (else -ENODATA) */
+static int x86_peci_temp_attr_get(const struct device *dev, enum sensor_channel chan,
+				  enum sensor_attribute attr, struct sensor_value *val)
+{
+	struct x86_peci_temp_data *data = dev->data;
+
+	if (chan != SENSOR_CHAN_ALL && chan != SENSOR_CHAN_DIE_TEMP) {
+		return -ENOTSUP;
+	}
+	if (attr != SENSOR_ATTR_UPPER_THRESH) {
+		return -ENOTSUP;
+	}
+	if (!data->tjmax_valid) {
+		return -ENODATA;
+	}
+
+	val->val1 = data->tjmax;
+	val->val2 = 0;
+
+	return 0;
+}
+
 static const struct sensor_driver_api x86_peci_temp_driver_api = {
 	.sample_fetch = x86_peci_temp_sample_fetch,
 	.channel_get = x86_peci_temp_channel_get,
+	.attr_get = x86_peci_temp_attr_get,
 };
 
 static int x86_peci_temp_init(const struct device *dev)
