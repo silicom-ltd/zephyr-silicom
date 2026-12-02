@@ -8,6 +8,7 @@
 #define DT_DRV_COMPAT x86_peci_temp
 
 #include <stdlib.h>
+#include <string.h>
 #include <zephyr/kernel.h>
 #include <zephyr/device.h>
 #include <zephyr/devicetree.h>
@@ -31,6 +32,25 @@ LOG_MODULE_REGISTER(x86_peci_temp, CONFIG_X86_PECI_TEMP_LOG_LEVEL);
  */
 #define PECI_SAFE_TEMP		72
 
+/*
+ * TjMax outside this range is treated as a bad reply. Intel client parts
+ * report 85-110 C; this only rejects garbage (0, 0xFF, ...).
+ */
+#define PECI_TJMAX_MIN		60u
+#define PECI_TJMAX_MAX		130u
+
+/*
+ * GetTemp() replies 0x8000-0x81FF are error codes, not temperatures:
+ * 0x8000 general sensor error, 0x8001 reserved, 0x8002 underflow,
+ * 0x8003-0x81FF reserved (Zephyr's peci.h names 0x8003 "overflow").
+ * Intel's EC code (ecfw-zephyr drivers/peci_hub.c) checks only 0x8000,
+ * 0x8002 and 0x8003; the whole range is rejected here, as Linux does
+ * (drivers/hwmon/peci/cputemp.c, dts_valid()). Converted as temperatures
+ * these replies read about -412 C.
+ */
+#define PECI_GET_TEMP_ERR_FIRST	0x8000u
+#define PECI_GET_TEMP_ERR_LAST	0x81FFu
+
 
 struct peci_dev_config {
 	const struct device *peci_dev;
@@ -47,6 +67,40 @@ struct x86_peci_temp_data {
 };
 
 static int peci_get_tjmax(const struct device *dev, uint8_t *tjmax);
+
+/*
+ * PECI FCS: CRC-8, polynomial x^8 + x^2 + x + 1 (0x07), initial value 0,
+ * MSB first. The read FCS covers the read data bytes only; a client that
+ * aborts sends it inverted, which also fails this check.
+ */
+static uint8_t peci_fcs(const uint8_t *buf, size_t len)
+{
+	uint8_t crc = 0;
+
+	for (size_t i = 0; i < len; i++) {
+		crc ^= buf[i];
+		for (int bit = 0; bit < 8; bit++) {
+			crc = (crc & 0x80) ? (uint8_t)((crc << 1) ^ 0x07) : (uint8_t)(crc << 1);
+		}
+	}
+
+	return crc;
+}
+
+/* Zephyr PECI drivers store the read FCS at rx_buffer.buf[rx_buffer.len] */
+static bool peci_rx_fcs_ok(const struct peci_msg *packet)
+{
+	uint8_t rx_fcs = packet->rx_buffer.buf[packet->rx_buffer.len];
+	uint8_t calc = peci_fcs(packet->rx_buffer.buf, packet->rx_buffer.len);
+
+	if (rx_fcs != calc) {
+		LOG_ERR("PECI cmd 0x%02x bad FCS: got 0x%02x, expected 0x%02x",
+			packet->cmd_code, rx_fcs, calc);
+		return false;
+	}
+
+	return true;
+}
 
 /*
  * Runs in the system workqueue thread, not ISR context (unlike the k_timer
@@ -68,7 +122,7 @@ static void peci_ping(struct k_work *work)
 		return;
 	}
 
-	LOG_DBG("Got TJMax %d",data->tjmax);
+	LOG_INF("TjMax %u C", data->tjmax);
 	data->tjmax_valid = true;
 	data->cpu_up = true;
 }
@@ -81,7 +135,7 @@ static int peci_get_tjmax(const struct device *dev, uint8_t *tjmax)
 	int ret;
 	int retries = 3;
 	uint8_t peci_resp;
-	uint8_t rx_fcs;
+	uint8_t value;
 	struct peci_msg packet;
 
 	uint8_t peci_resp_buf[PECI_RD_PKG_LEN_DWORD+1] = {0};
@@ -96,25 +150,43 @@ static int peci_get_tjmax(const struct device *dev, uint8_t *tjmax)
 	packet.rx_buffer.buf = peci_resp_buf;
 	packet.rx_buffer.len = PECI_RD_PKG_LEN_DWORD;
 
+	/*
+	 * A reply counts only if the transfer succeeded, the read FCS matches,
+	 * the completion code is success and the value is in range. Anything
+	 * else is retried here, then by peci_ping() a second later; *tjmax is
+	 * written only on a good reply.
+	 */
 	do {
-		rx_fcs = 0;
+		memset(peci_resp_buf, 0, sizeof(peci_resp_buf));
 		packet.addr = PECI_HOST_ADDR;
 		packet.cmd_code = PECI_CMD_RD_PKG_CFG0;
 
 		ret = peci_transfer(dev, &packet);
-
-		peci_resp = packet.rx_buffer.buf[0];
-		rx_fcs = packet.rx_buffer.buf[PECI_RD_PKG_LEN_DWORD];
-		k_sleep(K_MSEC(1));
 		retries--;
-	} while ((peci_resp != PECI_CC_RSP_SUCCESS) && (retries > 0));
 
-	if (peci_resp != PECI_CC_RSP_SUCCESS)
-		return -1;
+		if (ret == 0 && peci_rx_fcs_ok(&packet)) {
+			peci_resp = packet.rx_buffer.buf[0];
+			/* Data byte 2 = bits 23:16 of the Temperature Target dword */
+			value = packet.rx_buffer.buf[3];
 
-	*tjmax = packet.rx_buffer.buf[3];
+			if (peci_resp != PECI_CC_RSP_SUCCESS) {
+				LOG_DBG("TjMax read: completion code 0x%02x", peci_resp);
+				ret = -EIO;
+			} else if (value < PECI_TJMAX_MIN || value > PECI_TJMAX_MAX) {
+				LOG_ERR("TjMax read: %u C out of range", value);
+				ret = -ERANGE;
+			} else {
+				*tjmax = value;
+				return 0;
+			}
+		} else if (ret == 0) {
+			ret = -EIO; /* bad FCS */
+		}
 
-	return 0;
+		k_sleep(K_MSEC(1));
+	} while (retries > 0);
+
+	return ret;
 }
 
 static int peci_get_temp(const struct device *dev, float *temperature)
@@ -125,7 +197,6 @@ static int peci_get_temp(const struct device *dev, float *temperature)
 	uint16_t raw_reading;
 	int32_t milli_c;
 	double tmp;
-	uint8_t rx_fcs;
 	int ret;
 	struct peci_msg packet = {0};
 
@@ -133,7 +204,6 @@ static int peci_get_temp(const struct device *dev, float *temperature)
 
 	if (!data->cpu_up) return -ENODEV;
 
-	rx_fcs = 0;
 	packet.tx_buffer.buf = NULL;
 	packet.tx_buffer.len = PECI_GET_TEMP_WR_LEN;
 	packet.rx_buffer.buf = peci_resp_buf;
@@ -148,17 +218,29 @@ static int peci_get_temp(const struct device *dev, float *temperature)
 		return ret;
 	}
 
-	rx_fcs = packet.rx_buffer.buf[PECI_GET_TEMP_RD_LEN];
+	if (!peci_rx_fcs_ok(&packet)) {
+		return -EIO;
+	}
+
 	raw_cpu_temp = (int16_t)(packet.rx_buffer.buf[PECI_GET_TEMP_LSB] |
 			(int16_t)((packet.rx_buffer.buf[PECI_GET_TEMP_MSB] << 8) & 0xFF00));
+	raw_reading = (uint16_t)raw_cpu_temp;
 
-	if ((uint16_t)raw_cpu_temp == 0x8000) {
-		LOG_ERR("Invalid PECI temp 0x8000, reporting safe temp %d C", PECI_SAFE_TEMP);
+	/*
+	 * Replies that are not a temperature, as in Intel's EC code
+	 * (drivers/peci_hub.c in ecfw-zephyr): the error codes, 0x0000 (seen
+	 * from the CPU during reset; it would read as exactly TjMax) and any
+	 * positive value (above TjMax). Report the safe temperature, as for
+	 * 0x8000 before; consumers see -EBADMSG.
+	 */
+	if ((raw_reading >= PECI_GET_TEMP_ERR_FIRST && raw_reading <= PECI_GET_TEMP_ERR_LAST) ||
+	    raw_cpu_temp >= 0) {
+		LOG_ERR("Invalid PECI temp 0x%04x, reporting safe temp %d C",
+			raw_reading, PECI_SAFE_TEMP);
 		*temperature = PECI_SAFE_TEMP;
 		return -EBADMSG;
 	}
 
-	raw_reading = (uint16_t)raw_cpu_temp;
 	raw_cpu_temp = ~raw_cpu_temp + 1;
 	*temperature = (float)(raw_cpu_temp & 0x3F) / 64;
 	raw_cpu_temp = (raw_cpu_temp >> 6);
@@ -200,9 +282,32 @@ static int x86_peci_temp_channel_get(const struct device *dev, enum sensor_chann
 	return sensor_value_from_float(val, data->temp_out);
 }
 
+/* SENSOR_ATTR_UPPER_THRESH reports TjMax, once it has been read (else -ENODATA) */
+static int x86_peci_temp_attr_get(const struct device *dev, enum sensor_channel chan,
+				  enum sensor_attribute attr, struct sensor_value *val)
+{
+	struct x86_peci_temp_data *data = dev->data;
+
+	if (chan != SENSOR_CHAN_ALL && chan != SENSOR_CHAN_DIE_TEMP) {
+		return -ENOTSUP;
+	}
+	if (attr != SENSOR_ATTR_UPPER_THRESH) {
+		return -ENOTSUP;
+	}
+	if (!data->tjmax_valid) {
+		return -ENODATA;
+	}
+
+	val->val1 = data->tjmax;
+	val->val2 = 0;
+
+	return 0;
+}
+
 static const struct sensor_driver_api x86_peci_temp_driver_api = {
 	.sample_fetch = x86_peci_temp_sample_fetch,
 	.channel_get = x86_peci_temp_channel_get,
+	.attr_get = x86_peci_temp_attr_get,
 };
 
 static int x86_peci_temp_init(const struct device *dev)
