@@ -65,10 +65,12 @@ int eeprom_target_set_addr(const struct device *dev, uint8_t addr);
  * @brief Whether the LM75 target is serving a real reading
  *
  * True when the latest poll (every 500 ms) read the backing target-sensor
- * successfully. False before the first successful poll, after any failed
- * poll (even one where the last good reading is carried forward), and while
- * the device is powered off. See failsafe-temp-millic in lm75-base.yaml for
- * what is served in each case.
+ * successfully. False before the first successful poll, and while the device
+ * is powered off. Also false after any failed poll, whatever is served for
+ * it: the last good reading (up to 3 failures in a row), 72 deg C (from the
+ * 4th failure in a row until a read succeeds), or the sensor's own safe
+ * value (-EBADMSG). See failsafe-temp-millic in lm75-base.yaml for what is
+ * served in each case.
  *
  * @param dev Pointer to the device structure for the driver instance.
  */
